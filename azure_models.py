@@ -30,7 +30,41 @@ def deployments():
         ("GPT 6 Sol", "sol"), ("GPT Astra", "astra"),
     ) if config.get(key) and config.get("endpoint") and config.get("key")}
 
+def response_input(messages):
+    """Translate chat-style workspace messages to Responses API input items."""
+    converted = []
+    for message in messages:
+        content = message["content"]
+        if isinstance(content, list):
+            parts = []
+            for part in content:
+                if part["type"] == "text":
+                    parts.append({"type": "input_text", "text": part["text"]})
+                elif part["type"] == "image_url":
+                    parts.append({"type": "input_image", "image_url": part["image_url"]["url"]})
+            content = parts
+        converted.append({"role": message["role"], "content": content})
+    return converted
+
+def explain_error(exc):
+    import re
+    status = getattr(exc, "status_code", None)
+    if status != 400:
+        return "Azure request failed (" + type(exc).__name__ + "). Check the connection and deployment."
+    body = getattr(exc, "body", {}) or {}
+    if isinstance(body, dict):
+        body = body.get("error", body)
+    if not isinstance(body, dict):
+        body = {}
+    code = str(body.get("code") or "")
+    param = str(body.get("param") or "")
+    code = re.sub(r"[^a-zA-Z0-9_.-]", "", code)[:60]
+    param = re.sub(r"[^a-zA-Z0-9_.\[\]-]", "", param)[:80]
+    detail = ", ".join(x for x in (code, param) if x)
+    return "Azure rejected the request (HTTP 400" + (", " + detail if detail else "") + "). Check the model, input files and thinking effort."
+
 def respond(deployment, messages, effort, usage_callback, attachments, generated):
+    import json
     from workspace_tools import TOOLS, execute
     config = connection()
     endpoint = validate_endpoint(config["endpoint"])
@@ -40,41 +74,38 @@ def respond(deployment, messages, effort, usage_callback, attachments, generated
     else:
         client = AzureOpenAI(azure_endpoint=endpoint, api_version=config["version"],
                              api_key=config["key"], max_retries=0, timeout=120)
-    conversation = list(messages)
+    tools = [{"type": "function", **tool["function"], "strict": False} for tool in TOOLS]
+    conversation = response_input(messages)
     for _ in range(6):
-        kwargs = dict(model=deployment, messages=conversation, stream=True, tools=TOOLS,
-                      stream_options={"include_usage": True}, max_completion_tokens=4096)
+        kwargs = dict(model=deployment, input=conversation, tools=tools, stream=True,
+                      store=False, include=["reasoning.encrypted_content"], max_output_tokens=8192)
         if effort != "Model default":
-            kwargs["reasoning_effort"] = effort.lower()
-        calls = {}
-        text = []
-        with client.chat.completions.create(**kwargs) as stream:
-            for chunk in stream:
-                if chunk.usage:
-                    usage_callback(chunk.usage.prompt_tokens, chunk.usage.completion_tokens)
-                if not chunk.choices:
-                    continue
-                delta = chunk.choices[0].delta
-                if delta.content:
-                    text.append(delta.content)
-                    yield delta.content
-                for part in delta.tool_calls or []:
-                    call = calls.setdefault(part.index, {"id": "", "type": "function",
-                        "function": {"name": "", "arguments": ""}})
-                    if part.id:
-                        call["id"] += part.id
-                    if part.function:
-                        call["function"]["name"] += part.function.name or ""
-                        call["function"]["arguments"] += part.function.arguments or ""
+            kwargs["reasoning"] = {"effort": effort.lower()}
+        completed = None
+        with client.responses.create(**kwargs) as stream:
+            for event in stream:
+                if event.type == "response.output_text.delta":
+                    yield event.delta
+                elif event.type == "response.completed":
+                    completed = event.response
+                elif event.type == "response.incomplete":
+                    raise RuntimeError("The response reached its output limit. Try a shorter request.")
+                elif event.type in ("response.failed", "error"):
+                    raise RuntimeError("Azure could not complete the response.")
+        if completed is None:
+            raise RuntimeError("The response stream ended before completion.")
+        if completed.usage:
+            usage_callback(completed.usage.input_tokens, completed.usage.output_tokens)
+        calls = [item for item in completed.output if item.type == "function_call"]
         if not calls:
             return
-        ordered = [calls[i] for i in sorted(calls)]
-        conversation.append({"role": "assistant", "content": "".join(text) or None, "tool_calls": ordered})
-        for call in ordered:
+        # Replay every output item, including opaque reasoning items, in order.
+        conversation.extend(item.model_dump(exclude_none=True) for item in completed.output)
+        for call in calls:
             try:
-                result = execute(call["function"]["name"], call["function"]["arguments"], attachments, generated)
+                result = execute(call.name, call.arguments, attachments, generated)
             except Exception as exc:
                 result = {"error": str(exc)}
-            import json
-            conversation.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result, default=str)})
+            conversation.append({"type": "function_call_output", "call_id": call.call_id,
+                                 "output": json.dumps(result, default=str)})
     yield "\nThe workspace tool limit was reached. Please continue in another message."

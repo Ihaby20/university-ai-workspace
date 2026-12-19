@@ -4,7 +4,7 @@ import mimetypes
 from datetime import datetime, timezone
 import streamlit as st
 import storage as db
-from azure_models import deployments, respond, connection, validate_endpoint
+from azure_models import deployments, respond, connection, validate_endpoint, explain_error
 from local_ai import read_file, format_messages
 
 st.set_page_config(page_title="University AI", page_icon="🎓", layout="wide")
@@ -188,4 +188,4 @@ if prompt or (retry and models):
         st.session_state.upload_key += 1
         st.rerun()
     except Exception as exc:
-        st.error("Azure request failed (" + type(exc).__name__ + "). Check the deployment and supported model options.")
+        st.error(explain_error(exc))

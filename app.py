@@ -6,6 +6,7 @@ import streamlit as st
 import storage as db
 from azure_models import deployments, respond, connection, validate_endpoint, explain_error
 from local_ai import read_file, format_messages
+from math_render import render_math
 
 st.set_page_config(page_title="University AI", page_icon="🎓", layout="wide")
 prefs = db.pref("settings", {})
@@ -135,7 +136,7 @@ if chat_id:
 rows = db.query("SELECT * FROM messages WHERE chat_id=? ORDER BY rowid", (chat_id,)) if chat_id else []
 for row in rows:
     with st.chat_message(row["role"]):
-        st.markdown(row["content"])
+        st.markdown(render_math(row["content"]))
         for i, f in enumerate(json.loads(row["files"])):
             st.caption(("Generated file: " if f.get("generated") else "Attachment: ") + f["name"])
             raw = f.get("raw") or f.get("image")
@@ -168,7 +169,7 @@ if prompt:
         st.session_state.chat = chat_id
     db.add_message(chat_id, "user", prompt, attachments)
     with st.chat_message("user"):
-        st.markdown(prompt)
+        st.markdown(render_math(prompt))
 if prompt or (retry and models):
     rows = db.query("SELECT * FROM messages WHERE chat_id=? ORDER BY rowid", (chat_id,))
     instructions = prefs.get("instructions", "")

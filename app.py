@@ -1,4 +1,6 @@
 import json
+import base64
+import mimetypes
 from datetime import datetime, timezone
 import streamlit as st
 import storage as db
@@ -134,11 +136,20 @@ rows = db.query("SELECT * FROM messages WHERE chat_id=? ORDER BY rowid", (chat_i
 for row in rows:
     with st.chat_message(row["role"]):
         st.markdown(row["content"])
-        for f in json.loads(row["files"]):
-            st.caption("Attachment: " + f["name"])
+        for i, f in enumerate(json.loads(row["files"])):
+            st.caption(("Generated file: " if f.get("generated") else "Attachment: ") + f["name"])
+            raw = f.get("raw") or f.get("image")
+            if raw:
+                st.download_button("Download " + f["name"], base64.b64decode(raw), file_name=f["name"],
+                    mime=f.get("mime") or mimetypes.guess_type(f["name"])[0] or "application/octet-stream",
+                    key=f"download_{row['id']}_{i}")
+            if f.get("note"):
+                st.caption(f["note"])
 
-files = st.file_uploader("Attachments", type=["txt","csv","md","pdf","docx","png","jpg","jpeg","webp"],
-                         accept_multiple_files=True, key="files_" + str(st.session_state.upload_key))
+files = st.file_uploader("Attachments", accept_multiple_files=True,
+                         key="files_" + str(st.session_state.upload_key))
+st.caption("Images, PDFs, Office files, spreadsheets and text can be read. Other formats can be stored and downloaded.")
+
 retry = False
 if rows and rows[-1]["role"] == "user":
     retry = st.button("Retry response")
@@ -146,6 +157,9 @@ prompt = st.chat_input("Ask anything about your studies…", disabled=not bool(m
 if prompt:
     try:
         attachments = [read_file(f) for f in files]
+        for attachment in attachments:
+            if attachment.get("note"):
+                st.warning(attachment["name"] + " — " + attachment["note"])
     except Exception as exc:
         st.error("Could not read an attachment: " + str(exc))
         st.stop()
@@ -162,13 +176,15 @@ if prompt or (retry and models):
         instructions += "\nRespond in " + prefs["language"] + "."
     memories = [r["content"] for r in db.query("SELECT content FROM memories")] if prefs.get("memory") else []
     messages = format_messages(rows, instructions, memories)
+    available = [f for row in rows for f in json.loads(row["files"])]
+    generated = []
     def record(inp, out):
         db.query("INSERT INTO usage VALUES(?,?,?,?,?)", (db.uid(), model, inp, out, db.now()))
     try:
         with st.chat_message("assistant"):
-            answer = st.write_stream(respond(models[model], messages, effort, record))
-        if answer:
-            db.add_message(chat_id, "assistant", str(answer))
+            answer = st.write_stream(respond(models[model], messages, effort, record, available, generated))
+        if answer or generated:
+            db.add_message(chat_id, "assistant", str(answer) if answer else "Your files are ready to download.", generated)
         st.session_state.upload_key += 1
         st.rerun()
     except Exception as exc:
